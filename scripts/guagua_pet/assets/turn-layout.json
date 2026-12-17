@@ -1,0 +1,16 @@
+{
+ "frameWidth": 66,
+ "frameHeight": 66,
+ "animations": {
+  "turn-sit-side": {
+   "row": 0,
+   "frameCount": 4,
+   "frameDurationsMs": [
+    55,
+    55,
+    55,
+    55
+   ]
+  }
+ }
+}
