@@ -184,7 +184,7 @@ DWELL = {  # ("loops"|"secs", lo, hi); default 1 loop
 EVENTS = {
     "cursor lingers near (2.5 s)": "ear-perk → head-tilt → paw-wave | tap-yarn-ball",
     "cursor sweeps past fast": "face cursor → pounce (cooldown 90 s)",
-    "user idle 90 s (awake)": "sink below the floor → peek chain (looking for you)",
+    "user idle 90 s (awake)": "sink below the floor → rise back up → head-tilt / ear-perk (looking for you)",
     "user idle 5 min": "walk back to the right-side nook, then sleep until you are back",
     "user returns": "asleep: yawn → stretch; peeking: tongue-meow → leave; away > 3 min: meow",
     "click": "asleep: wake; peeking: tongue-meow; else ear-perk/head-tilt/meow/paw-wave",
@@ -553,7 +553,7 @@ def run_gui(args):
             self.speed = 80
             self.walk_last = self.walk_settle_until = None
             self.walk_elapsed = self.walk_frame_elapsed = 0.0
-            self.sink, self.fx, self.fx_sprite, self.after_hide = 0.0, None, "idle", "peek-in"
+            self.sink, self.fx, self.fx_sprite, self.after_hide = 0.0, None, "idle", "_emerge"
             self.rise_from = self.rise_t0 = 0.0
             self.rise_dur = 1.0
             self.xf = None                  # (old pixmap, offset, t0, dur, kind)
@@ -787,13 +787,16 @@ def run_gui(args):
                 if p < 1:
                     return self.schedule(30)
                 if kind == "_duck":
-                    self.after_hide = "peek-in"
+                    self.after_hide = "_emerge"
                     self.enter("_hide")
                 elif kind == "_unduck":
                     self.after_hide = "_emerge"
                     self.enter("_hide")
                 elif kind == "_hide":
                     self.enter(self.after_hide)
+                elif kind == "_emerge":      # pixel-cat peek: rise from behind the floor, look around
+                    self.queue = ["head-tilt", "ear-perk"]
+                    self.enter("ear-perk")
                 else:
                     self.enter("idle")
                 return
@@ -1050,8 +1053,7 @@ def run_gui(args):
                               "ear-perk", "paw-wave", "tap-yarn-ball"],
                       "睡姿": ["doze-sitting"] + SLEEP_POSES,
                       "怪动作": ["butt-up-peek", "crossed-paws", "melting-in-a-box",
-                               "penguin-sit", "upside-down-peek"],
-                      "视频(瓜瓜真猫)": sorted(PEEKS)}
+                               "penguin-sit", "upside-down-peek"]}
             for g, names in groups.items():
                 gm = sub.addMenu(g)
                 for n in names:
