@@ -1,6 +1,6 @@
 import json,numpy as np,cv2
 from PIL import Image
-A='/Users/sloblucyra/Documents/opencode/XiaoGuaguaButler/scripts/guagua_pet/assets/'
+A=__import__('os').path.join(__import__('os').path.dirname(__import__('os').path.abspath(__file__)),'..','assets')+'/'
 def frame(png,lay,name,i):
     d=json.load(open(A+lay))['animations'][name]; im=Image.open(A+png).convert('RGBA')
     return np.array(im.crop((i*66,d['row']*66,i*66+66,d['row']*66+66))).astype(np.float32)

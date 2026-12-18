@@ -142,7 +142,7 @@ TABLE = {
     "idle": [("walk", .23), ("yawn", .04), ("tail-swish", .12),
              ("head-tilt", .10), ("ear-perk", .10), ("sniff", .09), ("knead", .14),
              ("stretch", .12), ("meow", .04), ("crossed-paws", .08), ("penguin-sit", .06),
-             ("paw-wave", .10), ("tap-yarn-ball", .12),
+             ("paw-wave", .10), ("tap-yarn-ball", .12), ("groom", .08),
              ("butt-up-peek", .05), ("melting-in-a-box", .04), ("upside-down-peek", .04)],
     "yawn": [("doze-sitting", .45), ("idle", .40), ("stretch", .15)],   # after waking → stretch
     "doze-sitting": [("SLEEP", .85), ("idle", .15)],
@@ -159,6 +159,7 @@ TABLE = {
     "ear-perk": [("idle", .50), ("head-tilt", .25), ("sniff", .25)],
     "meow": [("idle", .85), ("ear-perk", .15)],
     "paw-wave": [("idle", 1.0)],
+    "groom": [("idle", .80), ("ear-perk", .20)],
     "crossed-paws": [("idle", .6), ("doze-sitting", .4)],
     "penguin-sit": [("idle", 1.0)],
     "butt-up-peek": [("idle", 1.0)],
@@ -207,7 +208,7 @@ def front_turn_frame(elapsed):
     return None
 
 GROUP = {}
-for _n in ("idle meow tail-swish yawn ear-perk head-tilt paw-wave doze-sitting "
+for _n in ("idle meow tail-swish yawn ear-perk head-tilt paw-wave groom doze-sitting "
            "penguin-sit").split():
     GROUP[_n] = "sit"
 for _n in ("knead crossed-paws sleep sleep-chin-on-paws sleep-tail-hug").split():
@@ -222,19 +223,44 @@ for _n in ("peek-in peek-meow look-up tongue-meow look-down rise-up stargaze").s
     GROUP[_n] = "peek"
 
 
+# Any pose change routes through hub poses (sit - loaf - lie, sit - side, loaf - box). Each hop is a
+# squash-through: the old pose is compressed toward the midpoint of the two silhouettes, then the new
+# pose grows out of it, so two poses are never drawn on top of each other (see build_bridge).
+HUBS = {"sit": ("idle", 0), "loaf": ("knead", 0), "lie": ("sleep-on-side", 0),
+        "side": ("walk", 0), "box": ("melting-in-a-box", 0)}
+EDGES = {"sit": ("loaf", "side"), "loaf": ("sit", "lie", "side", "box"), "lie": ("loaf",),
+         "side": ("sit", "loaf"), "box": ("loaf",)}
+BRIDGE_FRAME_S = 0.055
+
+
+def group_path(a, b):
+    prev, queue = {a: None}, [a]
+    while queue:
+        g = queue.pop(0)
+        if g == b:
+            break
+        for n in EDGES.get(g, ()):
+            if n not in prev:
+                prev[n] = g
+                queue.append(n)
+    if b not in prev:
+        return None
+    path, g = [], b
+    while g is not None:
+        path.insert(0, g)
+        g = prev[g]
+    return path
+
+
 def bridge(a, b):
-    """None | 'step' | 'settle' | 'front-turn'"""
+    """None | 'step' | 'path'"""
     ga, gb = GROUP.get(a), GROUP.get(b)
+    c = COST.get(a, {}).get(b, 0)
     if ga is None or gb is None or "peek" in (ga, gb):
-        c = COST.get(a, {}).get(b, 0)
         return "step" if c >= .2 else None
     if ga == gb:
-        return "step" if COST.get(a, {}).get(b, 0) >= .2 else None
-    if ga == "sit" and gb == "side" and "turn-sit-side" in LAYOUT:
-        return "front-turn"
-    if "side" in (ga, gb):
-        return "step"
-    return "settle"
+        return "path" if c >= .2 else None
+    return "path" if group_path(ga, gb) else "step"
 
 
 def closeness(a, b):
@@ -367,6 +393,23 @@ def run_gui(args):
     import numpy as np
     import cv2
 
+    def defringe(im):
+        """Drop the dark rim of the source art: edge pixels take the colour of the
+        nearest interior pixels, so the silhouette ends clean with no outline."""
+        a = np.asarray(im, dtype=np.float32)
+        col, al = a[..., :3].copy(), a[..., 3] > 127
+        core = cv2.erode(al.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        ring = al & ~core
+        w = core.astype(np.float32)
+        for _ in range(2):
+            num = cv2.blur(col * w[..., None], (3, 3))
+            den = cv2.blur(w, (3, 3))
+            fill = ring & (w == 0) & (den > 0)
+            col[fill] = num[fill] / den[fill][:, None]
+            w = np.where(fill, 1.0, w)
+        out = np.dstack([col, a[..., 3]])
+        return PILImage.fromarray(out.astype(np.uint8), "RGBA")
+
     def smooth_up(im, px):
         """66px RGBA -> px: bleed colours past the edge (no halos), bicubic colour,
         bicubic alpha re-sharpened into a clean anti-aliased contour."""
@@ -389,25 +432,105 @@ def run_gui(args):
         out = np.dstack([col, al * 255.0]).astype(np.uint8)
         return PILImage.fromarray(out, "RGBA")
 
-    def frames(name, flip):
-        """66px source frame -> device-resolution pixmap"""
-        key = (name, flip, cfg["sc"], cfg["smooth"])
-        if key not in cache:
-            sheet, row, cnt, _ = LAYOUT[name]
-            px = int(round(spr() * dpr))
-            out = []
-            for i in FRAME_CUTS.get(name, range(cnt)):
-                im = sheets[sheet].crop((i * 66, row * 66, i * 66 + 66, row * 66 + 66))
-                im = smooth_up(im, px) if cfg["smooth"] else im.resize((px, px), PILImage.NEAREST)
-                im = fit_pose(im, name, cfg["smooth"])
-                if flip:
+    class LazyFrames:
+        """Pixmaps are built the first time a frame is drawn (no stall on first use)."""
+
+        def __init__(self, name, flip):
+            self.name, self.flip = name, flip
+            self.sheet, self.row, cnt, _ = LAYOUT[name]
+            self.src = list(FRAME_CUTS.get(name, range(cnt)))
+            self.px = int(round(spr() * dpr))
+            self.smooth = cfg["smooth"]
+            self.pms = {}
+
+        def __len__(self):
+            return len(self.src)
+
+        def __getitem__(self, k):
+            k = range(len(self.src))[k]
+            if k not in self.pms:
+                i, px = self.src[k], self.px
+                im = sheets[self.sheet].crop((i * 66, self.row * 66, i * 66 + 66, self.row * 66 + 66))
+                im = defringe(im)
+                im = smooth_up(im, px) if self.smooth else im.resize((px, px), PILImage.NEAREST)
+                im = fit_pose(im, self.name, self.smooth)
+                if self.flip:
                     im = im.transpose(PILImage.FLIP_LEFT_RIGHT)
                 qi = QImage(im.tobytes(), px, px, px * 4, QImage.Format_RGBA8888).copy()
                 pm = QPixmap.fromImage(qi)
                 pm.setDevicePixelRatio(dpr)
-                out.append(pm)
-            cache[key] = out
+                self.pms[k] = pm
+            return self.pms[k]
+
+    def frames(name, flip):
+        key = (name, flip, cfg["sc"], cfg["smooth"])
+        if key not in cache:
+            cache[key] = LazyFrames(name, flip)
         return cache[key]
+
+    def raw_tile(name, i):
+        """66px frame with its pose fit applied (nearest), exactly as the sheets draw it"""
+        sheet, row, cnt, _ = LAYOUT[name]
+        cut = FRAME_CUTS.get(name)
+        col = cut[min(i, len(cut) - 1)] if cut else min(i, cnt - 1)
+        im = sheets[sheet].crop((col * 66, row * 66, col * 66 + 66, row * 66 + 66))
+        return fit_pose(im, name, False)
+
+    def tile_box(im):
+        bb = im.getchannel("A").point(lambda v: 255 if v > 10 else 0).getbbox()
+        return bb or (0, 0, 66, 66)
+
+    def place(im, src, dst):
+        sx0, sy0, sx1, sy1 = src
+        dx0, dy0, dx1, dy1 = dst
+        kx, ky = (dx1 - dx0) / (sx1 - sx0), (dy1 - dy0) / (sy1 - sy0)
+        return im.transform((66, 66), PILImage.Transform.AFFINE,
+                            (1 / kx, 0, sx0 - dx0 / kx, 0, 1 / ky, sy0 - dy0 / ky),
+                            resample=PILImage.Resampling.NEAREST)
+
+    def squash(a, b, n=3):
+        ba, bb = tile_box(a), tile_box(b)
+        mid = [(ba[k] + bb[k]) / 2 for k in range(4)]
+        out = []
+        for k in range(1, n + 1):
+            t = k / (n + 1)
+            if t <= .5:
+                u = t / .5 * .9
+                out.append(place(a, ba, [ba[m] + (mid[m] - ba[m]) * u for m in range(4)]))
+            else:
+                u = (t - .5) / .5
+                out.append(place(b, bb, [mid[m] * (1 - u) + bb[m] * u for m in range(4)]))
+        return out
+
+    def build_bridge(cur_key, prev, name, flip):
+        path = group_path(GROUP.get(prev), GROUP.get(name))
+        if not path or cur_key is None:
+            return []
+        kf = [raw_tile(*cur_key)]
+        for i in range(1, len(path)):
+            edge = (path[i - 1], path[i])
+            if "turn-sit-side" in LAYOUT and edge in (("sit", "side"), ("side", "sit")):
+                for c in ((0, 3) if edge[0] == "sit" else (3, 0)):
+                    kf.append(raw_tile("turn-sit-side", c))
+            if i < len(path) - 1 and HUBS[path[i]][0] in LAYOUT:
+                kf.append(raw_tile(*HUBS[path[i]]))
+        kf.append(raw_tile(name, 0))
+        tiles = []
+        for i in range(len(kf) - 1):
+            tiles += squash(kf[i], kf[i + 1])
+            if i + 2 < len(kf):
+                tiles.append(kf[i + 1])
+        px = int(round(spr() * dpr))
+        out = []
+        for im in tiles:
+            im = smooth_up(im, px) if cfg["smooth"] else im.resize((px, px), PILImage.NEAREST)
+            if flip:
+                im = im.transpose(PILImage.FLIP_LEFT_RIGHT)
+            qi = QImage(im.tobytes(), px, px, px * 4, QImage.Format_RGBA8888).copy()
+            pm = QPixmap.fromImage(qi)
+            pm.setDevicePixelRatio(dpr)
+            out.append(pm)
+        return out
 
     def ease(p):
         return p * p * (3 - 2 * p)
@@ -434,6 +557,7 @@ def run_gui(args):
             self.rise_from = self.rise_t0 = 0.0
             self.rise_dur = 1.0
             self.xf = None                  # (old pixmap, offset, t0, dur, kind)
+            self.cur_key, self.xf_seq = None, []
             self.side_run = 0
             self.cur_pm, self.cur_offset = None, 0
             self.queue = []                 # forced next states (event scripts)
@@ -511,9 +635,9 @@ def run_gui(args):
 
         # ── state entry ──
         def enter(self, name, woke=False, walk_target=None):
-            # Keep the original assets, but never play the broken groom/scratch
-            # poses (extra paw and tail crossing through the head, respectively).
-            if name in ("groom", "ear-scratch"):
+            # groom was repainted (the grounded leg on the raised-paw side is gone, so no third
+            # arm). ear-scratch still has a tail crossing the head: never play it.
+            if name == "ear-scratch":
                 name = "ear-perk"
             prev = self.state
             self.pose_history = (self.pose_history + [(name, time.monotonic())])[-8:]
@@ -536,9 +660,15 @@ def run_gui(args):
             br = bridge(prev, name) if prev in LAYOUT and name != "peek-in" else None
             if prev == "walk" and name == "sniff":
                 br = "step"
-            if self.cur_pm is not None and br:
-                dur = {"step": .075, "settle": .22, "front-turn": FRONT_TURN_MS / 1000}[br]
-                self.xf = (self.cur_pm, self.cur_offset, time.monotonic(), dur, br)
+            if self.cur_pm is not None and br == "path":
+                seq = build_bridge(self.cur_key, prev, name, self.facing > 0 and name not in PEEKS)
+                if seq:
+                    self.xf_seq = seq
+                    self.xf = (None, 0, time.monotonic(), len(seq) * BRIDGE_FRAME_S, "path")
+                else:
+                    br = None
+            elif self.cur_pm is not None and br:
+                self.xf = (self.cur_pm, self.cur_offset, time.monotonic(), .075, "step")
             d = DWELL.get("sleep" if name in SLEEPERS else name)
             if name in ("walk", "trot"):
                 self.start_walk(force_trot=name == "trot", target=walk_target)
@@ -557,7 +687,7 @@ def run_gui(args):
             if name == "peek-in":     # slowly rise from behind the floor
                 self.rise_from, self.rise_t0, self.rise_dur = 1.0, time.time(), 1.3
             self.update()
-            self.schedule(16 if self.state in ("walk", "trot") or br == "front-turn" else self.dur())
+            self.schedule(16 if self.state in ("walk", "trot") or br == "path" else self.dur())
 
         def preview_walk_sniff(self):
             self.preview_walk_to("sniff")
@@ -674,7 +804,7 @@ def run_gui(args):
             _, _, cnt, _ = LAYOUT[self.state]
             if self.xf:                       # hold the animation still while bridging
                 self.update()
-                return self.schedule(16 if self.xf[4] == "front-turn" else 33)
+                return self.schedule(16 if self.xf[4] == "path" else 33)
             if self.state in ("walk", "trot"):
                 return self.tick_walk(cnt)
             self.fi += 1
@@ -726,10 +856,16 @@ def run_gui(args):
                 offset = int(self.sink * (S + 8))
                 p.drawPixmap(x, self.W - S + offset, pm)
                 self.cur_pm, self.cur_offset = pm, offset
+                self.cur_key = (name, 0 if name == "idle" else len(fr) - 1)
+                return
+            if self.xf and self.xf[4] == "path":
+                i = min(len(self.xf_seq) - 1, int((time.monotonic() - self.xf[2]) / BRIDGE_FRAME_S))
+                p.drawPixmap(x, self.W - S, self.xf_seq[i])
                 return
             name = self.state
             fr = frames(name, self.facing > 0 and name not in PEEKS)
             pm = fr[min(self.fi, len(fr) - 1)]
+            self.cur_key = (name, min(self.fi, len(fr) - 1))
             # The sniff sheet's paws end one source pixel above walk's plant.
             offset = round(S / 66) if name == "sniff" else 0
             if self.rise_from:
